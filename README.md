@@ -1,76 +1,96 @@
 # archflow-claude-skill
 
-A [Claude Code](https://docs.claude.com/en/docs/claude-code) skill that teaches Claude how to navigate and contribute to [ArchFlow](https://github.com/TheAlexPG/ArchFlow), the C4-style architecture-modeling tool.
+A [Claude Code](https://docs.claude.com/en/docs/claude-code) skill that lets Claude drive the [ArchFlow](https://github.com/TheAlexPG/ArchFlow) REST API with your API key — creating architecture objects, wiring connections, and laying out diagrams programmatically.
 
-## What is this?
+## What this gives you
 
-`SKILL.md` is a reference document that Claude Code (and other agents that support the [agentskills.io](https://agentskills.io) format) loads on demand when you're working in the ArchFlow codebase. It captures the project-specific conventions that aren't obvious from any single file:
+Once installed, when you ask Claude to do something like:
 
-- Layered backend architecture (router → service → SQLAlchemy)
-- Realtime fanout pattern (workspace channel + per-diagram channel)
-- Frontend server-state vs UI-state separation (TanStack Query vs Zustand)
-- Auth model (JWT and `ak_` API keys, the unenforced `permissions` field, workspace RBAC)
-- Alembic migration discipline (always-reversible)
-- The PR-based git workflow (branch naming, conventional commits, squash merge)
-- Common pitfalls (workspace header, fanout-before-delete, hand-editing the generated client)
+> "Sketch the architecture of the auth system in ArchFlow — a user, the API gateway, the auth service, and Postgres. Wire them up and put it on a fresh L3 diagram."
+
+…Claude knows exactly which endpoints to call, in what order, with which payloads. It will:
+
+1. Verify your API key with `GET /auth/me`.
+2. Pick (or ask you about) the workspace to operate in.
+3. Create each object with the right `type` (`person`, `system`, `container`, `component`, `group`).
+4. Create directed connections between them.
+5. Create a diagram and place every object on it with sensible x/y coordinates.
+6. Verify and report back.
+
+It also handles the things that aren't obvious from the API docs alone: the `X-Workspace-ID` header, the difference between an object and its diagram placement, why connections render only when both endpoints are placed on the same diagram, and the fact that API keys can't authenticate WebSockets (so realtime requires polling).
+
+## Prerequisites
+
+You need:
+
+- An ArchFlow account with an API key. Generate one at `your-archflow-host/settings/api-keys` or via `POST /api/v1/api-keys` — it starts with `ak_`.
+- A reachable ArchFlow base URL (the SaaS instance, or your self-hosted one).
+
+Set both as environment variables before starting Claude Code:
+
+```bash
+export ARCHFLOW_API_URL="https://api.archflow.tools"   # or http://localhost:8000
+export ARCHFLOW_API_KEY="ak_..."
+export ARCHFLOW_WORKSPACE_ID="..."   # optional; the skill will list and ask if unset
+```
 
 ## Installation
 
-The skill is a single file. Drop it where Claude Code looks for skills.
+`SKILL.md` is a single file. Drop it where Claude Code looks for skills.
 
 ### Per-user (works in every project)
 
 ```bash
-mkdir -p ~/.claude/skills/archflow-developer
+mkdir -p ~/.claude/skills/archflow-api-client
 curl -fsSL https://raw.githubusercontent.com/TheAlexPG/archflow-claude-skill/main/SKILL.md \
-  -o ~/.claude/skills/archflow-developer/SKILL.md
+  -o ~/.claude/skills/archflow-api-client/SKILL.md
 ```
 
-### Per-project (committed alongside ArchFlow)
+### Per-project (committed alongside the project that talks to ArchFlow)
 
 ```bash
-mkdir -p .claude/skills/archflow-developer
+mkdir -p .claude/skills/archflow-api-client
 curl -fsSL https://raw.githubusercontent.com/TheAlexPG/archflow-claude-skill/main/SKILL.md \
-  -o .claude/skills/archflow-developer/SKILL.md
+  -o .claude/skills/archflow-api-client/SKILL.md
 ```
 
 Either path works. Per-user installs apply to every Claude Code session you start; per-project installs follow the repo around so collaborators pick them up automatically.
 
-### Via git submodule (if you want updates)
+### Via git submodule (if you want updates without re-running curl)
 
 ```bash
-git submodule add https://github.com/TheAlexPG/archflow-claude-skill.git .claude/skills/archflow-developer
-git submodule update --remote .claude/skills/archflow-developer
+git submodule add https://github.com/TheAlexPG/archflow-claude-skill.git .claude/skills/archflow-api-client
+git submodule update --remote .claude/skills/archflow-api-client
 ```
 
 ## Verifying it loaded
 
-Start Claude Code in your ArchFlow checkout and ask something project-specific, e.g. "How do I add a new endpoint?" or "Where does the WebSocket fanout live?". Claude should pull from the skill instead of doing a generic FastAPI explanation.
+Start Claude Code with the env vars above set, then ask:
 
-If it doesn't, double-check that:
+> "Use ArchFlow to create a person object called 'End User' in my default workspace."
 
-1. The file is at `~/.claude/skills/archflow-developer/SKILL.md` (not `archflow-skill/`).
-2. The frontmatter is intact — the first line of the file must be `---`.
-3. You're using a Claude Code version that supports skills (`claude --version` ≥ recent 2026 build).
+Claude should:
 
-## Using the skill effectively
+1. Issue a `GET /api/v1/auth/me` to confirm the key.
+2. Either use `ARCHFLOW_WORKSPACE_ID` directly or list workspaces and ask which one.
+3. `POST /api/v1/objects` with `{"name": "End User", "type": "person", "scope": "external"}`.
+4. Report back the new object's UUID.
 
-The skill's frontmatter description explicitly triggers on "working in the ArchFlow repository". Claude will load it when:
+If it instead does generic FastAPI guesswork, the skill didn't load. Common causes:
 
-- The current directory looks like ArchFlow (FastAPI `app/api/v1/*.py`, `frontend/src/pages/*.tsx`, etc.)
-- The user's prompt mentions ArchFlow patterns (workspaces, diagrams, objects, connections, fanout, drafts).
+- File at the wrong path. It must be at `.../skills/archflow-api-client/SKILL.md`, not `archflow/SKILL.md`.
+- Missing or malformed YAML frontmatter — the first line of the file must be `---`.
+- An older Claude Code version that doesn't read the skills directory. `claude --version` should be a recent 2026 build.
 
-You can force-load it in a session with:
+## Security notes
 
-```
-/skill archflow-developer
-```
-
-(or whatever the equivalent slash command is in your Claude Code build).
+- An API key inherits the owning user's full access to ArchFlow. Treat it like a password. Don't commit it to git, don't paste it into tickets, and rotate it (`DELETE /api/v1/api-keys/{id}`, then create a fresh one) if it leaks.
+- The `permissions` array on an API key is currently stored but not enforced — there's no read-only mode at the key level. If you don't trust the agent with write access, use a key owned by a `viewer`-role user, since workspace RBAC *is* enforced based on the owning user's role.
+- The skill only documents the API; it never hard-codes URLs or keys. Configuration always comes from `ARCHFLOW_API_URL` / `ARCHFLOW_API_KEY` env vars in the agent's environment.
 
 ## Updating
 
-This repo and the upstream copy in [`ArchFlow/docs/claude-skills/archflow-skill/SKILL.md`](https://github.com/TheAlexPG/ArchFlow/blob/main/docs/claude-skills/archflow-skill/SKILL.md) are kept in sync. When ArchFlow's conventions change materially, both files get updated together. PRs against either copy are welcome — please cross-link them so we don't drift.
+The canonical copy lives upstream at [`ArchFlow/docs/claude-skills/archflow-skill/SKILL.md`](https://github.com/TheAlexPG/ArchFlow/blob/main/docs/claude-skills/archflow-skill/SKILL.md). This repo mirrors it. When ArchFlow's API evolves, both files are updated together. PRs are welcome on either copy — please cross-link them so we don't drift.
 
 ## License
 
